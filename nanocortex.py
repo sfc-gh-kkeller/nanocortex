@@ -1083,7 +1083,7 @@ class CortexAgent:
             "origin_application": "coding_agent",
             "tools": [{"tool_spec": {"type": "web_search", "name": "web_search"}}],
             "tool_choice": {"type": "auto"},
-            "tool_resources": {"web_search": {"api_mode": "grounding", "max_results": 10}},
+            "tool_resources": {"web_search": {"api_mode": "search", "max_results": 10}},
             "experimental": {
                 "UseLegacyAnswersToolNames": False,
                 "ResponseSchemaVersion": "v2",
@@ -1137,7 +1137,7 @@ class CortexAgent:
             },
             "tool_resources": {
                 "web_search": {
-                    "api_mode": "grounding",
+                    "api_mode": "search",
                     "max_results": 10
                 }
             }
