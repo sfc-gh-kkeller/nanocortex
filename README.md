@@ -11,6 +11,7 @@ A complete coding assistant that demonstrates the Cortex Agent API — authentic
 - **Client-side tools** — `bash`, `read`, `write`, `edit`, `glob`, `grep`, `snowflake_sql_execute`
 - **Server-side tools** — `web_search`
 - **SSE streaming** with full tool execution loop
+- **Thinking mode** — streams model reasoning (requires `claude-sonnet-4-6` or `claude-sonnet-4-5`)
 - **Self-correction** — reflection mode for automatic error recovery
 - **Interrupt & clarify** — `Ctrl+C` to stop and redirect the agent
 - **Prompt history** — up/down arrows to navigate previous inputs

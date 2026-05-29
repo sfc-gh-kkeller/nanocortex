@@ -1132,6 +1132,7 @@ class CortexAgent:
                 "ReasoningAgentFlowType": "simple",
                 "StopCondition": {"NumSteps": 15},
                 "ThinkingEffort": "medium",
+                "UseAdaptiveThinking": True,
                 "EnableStepTrace": True,
                 "CodingAgent": self._build_coding_agent_config(use_web_search_passthrough=False),
             },
@@ -1186,9 +1187,19 @@ class CortexAgent:
                 for evt in self._call():
                     evt_count += 1
                     etype = evt.get("_type", "")
+
+                    # Handle thinking deltas (show dimmed when not suppressed)
+                    if etype == "response.thinking.delta":
+                        txt = evt.get("text", "")
+                        if txt and not suppress_output:
+                            print(f"{DIM}{txt}{RESET}", end="", flush=True)
+                    elif etype == "response.thinking":
+                        # End of thinking block — add newline before text output
+                        if not suppress_output:
+                            print()
                     
                     # Handle both orchestrated (response.text.delta) and non-orchestrated (message.delta) formats
-                    if etype == "response.text.delta":
+                    elif etype == "response.text.delta":
                         txt = evt.get("text", "") or evt.get("delta", {}).get("text", "")
                         text_buf += txt
                         # For reflections, only show if it's not just "LGTM"
