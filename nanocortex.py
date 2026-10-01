@@ -8,6 +8,7 @@ Inspired by nanocode (https://github.com/1rgs/nanocode).
 Features:
 - Zero external dependencies (stdlib only!)
 - PAT (Programmatic Access Token) authentication  
+- Opt-in agent identity so agent-aware masking policies apply (--agent-identity)
 - Client-side tools: read, write, edit, glob, grep, bash
 - Image support: attach images inline with @path or /image command
 - SSE streaming with full tool call support
@@ -23,6 +24,8 @@ Environment Variables:
     SNOWFLAKE_USER      - Username  
     SNOWFLAKE_PAT       - Programmatic Access Token
     SNOWFLAKE_WAREHOUSE - (optional) Default warehouse for SQL execution
+    SNOWFLAKE_AGENT_IDENTITY - (optional) off | marker | service_agent | oauth
+    NANOCORTEX_TOKEN_CACHE   - (optional) Override the OAuth token cache path
 
 Usage:
     export SNOWFLAKE_ACCOUNT="myorg-myaccount"
@@ -41,10 +44,13 @@ License: MIT
 import argparse
 import base64
 import glob as globlib
+import hashlib
 import json
 import os
 import re
 import readline
+import secrets
+import ssl
 import subprocess
 import sys
 import threading
@@ -60,6 +66,36 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 HISTORY_FILE = Path("~/.nanocortex_history").expanduser()
 MAX_HISTORY = 1000
+
+# ---------------------------------------------------------------------------
+# Agent identity
+#
+# Snowflake can mark a session as agent-driven, which masking policies branch on
+# via SYS_CONTEXT('SNOWFLAKE$CURRENT', 'IS_AGENT_ACTIVATED'). Three modes beyond
+# "off", each yielding a different AGENT_TYPE:
+#
+#   marker        CLIENT_ENVIRONMENT.APPLICATION = cortex_code_cli on an ordinary
+#                 login -> CORTEX_LITE_AGENT. APPLICATION is the sole determinant;
+#                 CLIENT_APP_ID, CLIENT_APP_VERSION and QUERY_TAG make no
+#                 difference. Relies on undocumented server-side behavior.
+#   service_agent A user created with TYPE = SERVICE_AGENT authenticating by
+#                 key-pair JWT -> EXTERNAL_AGENT. No client-side change needed
+#                 beyond pointing at that user, so this mode only affects how we
+#                 report status.
+#   oauth         A security integration with IS_AGENTIC = TRUE, authorization
+#                 code flow -> EXTERNAL_AGENT. Keeps the human's identity while
+#                 marking their queries agentic.
+AGENT_IDENTITY_MODES = ("off", "marker", "service_agent", "oauth")
+
+# The APPLICATION value that activates CORTEX_LITE_AGENT.
+AGENT_MARKER_APPLICATION = "cortex_code_cli"
+DEFAULT_APPLICATION = "nanocortex"
+
+AGENT_STATUS_SQL = (
+    "SELECT SYS_CONTEXT('SNOWFLAKE$CURRENT', 'IS_AGENT_ACTIVATED') AS is_agent_activated, "
+    "SYS_CONTEXT('SNOWFLAKE$CURRENT', 'AGENT_TYPE') AS agent_type, "
+    "CURRENT_USER() AS current_user, CURRENT_ROLE() AS current_role"
+)
 
 # Try to import snowflake.connector for SQL execution (preferred method)
 try:
@@ -272,6 +308,268 @@ def generate_jwt_token(account: str, user: str, private_key_path: str, private_k
 
 
 # ---------------------------------------------------------------------------
+# OAuth2 token cache (for IS_AGENTIC OAuth agent identity)
+# ---------------------------------------------------------------------------
+
+EXPIRY_SKEW_SECONDS = 60  # refresh this far ahead of actual expiry
+
+
+class AuthRequired(Exception):
+    """An interactive login is needed but the caller cannot prompt."""
+
+    def __init__(self, conn_name: str):
+        self.conn_name = conn_name
+        super().__init__(
+            f"no usable cached token for '{conn_name}' - run "
+            f"`nanocortex.py auth login -c {conn_name}` in a terminal, then retry"
+        )
+
+
+def token_cache_path() -> Path:
+    """Where cached OAuth tokens live."""
+    override = os.environ.get("NANOCORTEX_TOKEN_CACHE")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "nanocortex" / "tokens.json"
+
+
+def _cache_key(account: str, client_id: str, scope: str) -> str:
+    """Fingerprint of the token's identity config.
+
+    A changed account, client or scope invalidates the cached entry, so we never
+    hand back a token minted for a different role than the one now requested.
+    """
+    raw = f"{account}|{client_id}|{scope or ''}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _cache_read() -> Dict:
+    try:
+        data = json.loads(token_cache_path().read_text())
+        if isinstance(data, dict) and isinstance(data.get("connections"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "connections": {}}
+
+
+def _cache_write(data: Dict) -> None:
+    """Write the cache atomically, owner-readable only."""
+    path = token_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def cache_load_token(conn_name: str, key: str) -> Optional[Dict]:
+    """Return the cached token for this connection, if it matches `key`."""
+    entry = _cache_read()["connections"].get(conn_name)
+    if not entry or entry.get("key") != key:
+        return None
+    token = entry.get("token")
+    return token if isinstance(token, dict) and token.get("access_token") else None
+
+
+def cache_store_token(conn_name: str, key: str, token: Dict) -> None:
+    data = _cache_read()
+    data["connections"][conn_name] = {
+        "key": key,
+        "token": token,
+        "obtained_at": time.time(),
+    }
+    _cache_write(data)
+
+
+def cache_clear_token(conn_name: Optional[str] = None) -> None:
+    data = _cache_read()
+    if conn_name is None:
+        data["connections"] = {}
+    else:
+        data["connections"].pop(conn_name, None)
+    _cache_write(data)
+
+
+def cache_status() -> Dict[str, Dict]:
+    return dict(_cache_read()["connections"])
+
+
+def token_is_expired(token: Dict, skew: int = EXPIRY_SKEW_SECONDS) -> bool:
+    expires_at = token.get("expires_at")
+    if expires_at is None:
+        return False  # no expiry info - assume usable, the server is the judge
+    return time.time() >= float(expires_at) - skew
+
+
+# ---------------------------------------------------------------------------
+# IS_AGENTIC OAuth flow (authorization code + PKCE, refresh grant)
+# ---------------------------------------------------------------------------
+
+def _oauth_post_token(account_url: str, client_id: str, client_secret: str,
+                      form: Dict[str, str]) -> Dict:
+    """POST to Snowflake's /oauth/token-request with HTTP Basic client auth."""
+    creds = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    req = urllib.request.Request(
+        f"{account_url.rstrip('/')}/oauth/token-request",
+        data=urllib.parse.urlencode(form).encode(),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Basic {creds}",
+        },
+        method="POST",
+    )
+    try:
+        resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    except urllib.error.HTTPError as e:
+        # OAuth errors arrive as JSON bodies on 4xx - surface them verbatim.
+        try:
+            body = json.loads(e.read())
+        except Exception:
+            raise RuntimeError(f"token request failed: HTTP {e.code}") from e
+        err = body.get("error", f"HTTP {e.code}")
+        desc = body.get("message") or body.get("error_description") or ""
+        raise RuntimeError(f"{err}: {desc}" if desc else str(err)) from e
+    if not resp.get("access_token"):
+        raise RuntimeError(f"token response missing access_token: {resp}")
+    return resp
+
+
+def _normalize_token(resp: Dict, previous_refresh: Optional[str] = None) -> Dict:
+    """Shape a token-endpoint response into our cache record."""
+    expires_at = None
+    if resp.get("expires_in") is not None:
+        try:
+            expires_at = time.time() + float(resp["expires_in"])
+        except (TypeError, ValueError):
+            expires_at = None
+    # Snowflake may omit the refresh token on a refresh - keep the one we had.
+    refresh = resp.get("refresh_token") or previous_refresh
+    return {
+        "access_token": resp["access_token"],
+        "refresh_token": refresh,
+        "expires_at": expires_at,
+        "token_type": resp.get("token_type", "Bearer"),
+        "scope": resp.get("scope"),
+    }
+
+
+def oauth_refresh(account_url: str, client_id: str, client_secret: str,
+                  refresh_token: str) -> Dict:
+    """Exchange a refresh token for a fresh access token."""
+    resp = _oauth_post_token(account_url, client_id, client_secret, {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    })
+    return _normalize_token(resp, previous_refresh=refresh_token)
+
+
+def oauth_authorize(account_url: str, client_id: str, client_secret: str,
+                    scope: str, redirect_port: int = 9000) -> Dict:
+    """Authorization-code flow with PKCE against Snowflake's OAuth endpoints.
+
+    Opens the system browser, captures the code on a localhost loopback
+    redirect, then exchanges it for an access token. `state` and PKCE are both
+    checked so a stray or forged redirect cannot inject a code.
+    """
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()
+    ).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+
+    captured: Dict[str, str] = {}
+    done = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            params = {k: (v[0] if v else "") for k, v in
+                      urllib.parse.parse_qs(parsed.query).items()}
+            captured.update(params)
+            ok = params.get("state") == state and "code" in params
+            self.send_response(200)
+            self.send_header("Content-type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b"<html><body style='font-family:sans-serif'><h2>nanocortex</h2><p>"
+                + (b"Signed in - you can close this tab."
+                   if ok else b"Login failed - check the terminal.")
+                + b"</p></body></html>"
+            )
+            done.set()
+
+        def log_message(self, fmt, *args):
+            return
+
+    # Snowflake validates the redirect URI against the integration, so the port
+    # must match OAUTH_REDIRECT_URI rather than being chosen freely.
+    server = HTTPServer(("127.0.0.1", redirect_port), Handler)
+    port = server.server_address[1]
+    redirect_uri = f"http://localhost:{port}/callback"
+    thread = threading.Thread(target=server.serve_forever,
+                             kwargs={"poll_interval": 0.2}, daemon=True)
+    thread.start()
+
+    try:
+        params = {
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        if scope:
+            params["scope"] = scope
+        auth_url = f"{account_url.rstrip('/')}/oauth/authorize?{urllib.parse.urlencode(params)}"
+        print(f"{DIM}Opening browser for OAuth login. If nothing opens, visit:{RESET}")
+        print(f"{DIM}  {auth_url}{RESET}")
+        webbrowser.open(auth_url)
+        if not done.wait(timeout=300):
+            raise RuntimeError("timed out waiting for the browser login")
+    finally:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    if "error" in captured:
+        desc = captured.get("error_description", "")
+        raise RuntimeError(f"{captured['error']}: {desc}" if desc else captured["error"])
+    if captured.get("state") != state:
+        raise RuntimeError("state mismatch on OAuth redirect - aborting")
+    if "code" not in captured:
+        raise RuntimeError(f"OAuth redirect carried no code: {sorted(captured)}")
+
+    resp = _oauth_post_token(account_url, client_id, client_secret, {
+        "grant_type": "authorization_code",
+        "code": captured["code"],
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    })
+    return _normalize_token(resp)
+
+
+# ---------------------------------------------------------------------------
 # Workload Identity Federation (WIF) - Cloud Provider Token Fetching
 # ---------------------------------------------------------------------------
 
@@ -477,7 +775,9 @@ class CortexAgent:
     """Cortex Agent client with connection management."""
     
     @classmethod
-    def from_connection(cls, conn_name: Optional[str] = None, model: str = "auto") -> "CortexAgent":
+    def from_connection(cls, conn_name: Optional[str] = None, model: str = "auto",
+                        agent_identity: Optional[str] = None,
+                        agent_role: Optional[str] = None) -> "CortexAgent":
         """Create agent from a named connection in connections.toml."""
         params, resolved_name = get_connection_params(conn_name)
         if not params:
@@ -508,12 +808,15 @@ class CortexAgent:
             conn_params=params,
             conn_name=resolved_name,
             model=model,
+            agent_identity=agent_identity,
+            agent_role=agent_role,
         )
         return agent
     
     def __init__(self, account: str, user: str, pat: Optional[str] = None, 
                  warehouse: str = None, conn_params: Dict = None, conn_name: str = None,
-                 model: str = "auto"):
+                 model: str = "auto", agent_identity: Optional[str] = None,
+                 agent_role: Optional[str] = None):
         self.account = account
         self.user = user
         self.pat = pat
@@ -531,22 +834,152 @@ class CortexAgent:
         self._connector_failed = False  # Track if connector init permanently failed
         self.reflect = True  # Self-correction mode (default: on)
         self._max_reflect_iterations = 2  # Max reflection attempts
+        # Agent identity: CLI flag > connections.toml > env var > "off"
+        self.agent_identity = (
+            agent_identity
+            or self.conn_params.get("agent_identity")
+            or os.environ.get("SNOWFLAKE_AGENT_IDENTITY")
+            or "off"
+        ).strip().lower()
+        if self.agent_identity not in AGENT_IDENTITY_MODES:
+            raise ValueError(
+                f"Invalid agent identity '{self.agent_identity}' "
+                f"(expected one of: {', '.join(AGENT_IDENTITY_MODES)})"
+            )
+        self.agent_role = agent_role or self.conn_params.get("agent_role")
+        self._oauth_token: Optional[str] = None  # IS_AGENTIC OAuth access token
+        self.agent_status: Optional[Dict[str, str]] = None  # last probe result
 
     @property
     def base_url(self) -> str:
         return f"https://{self.account.lower().replace('_', '-')}.snowflakecomputing.com"
+
+    @property
+    def oauth_scope(self) -> str:
+        """Scope for the IS_AGENTIC OAuth token.
+
+        Binding the role at mint time (`session:role:X`) is what actually
+        constrains the agent - switching role after login does not downscope the
+        token it already holds.
+        """
+        explicit = self.conn_params.get("oauth_scope")
+        if explicit:
+            return explicit
+        role = self.agent_role or self.conn_params.get("role")
+        return f"session:role:{role}" if role else ""
+
+    def _client_markers(self) -> Dict:
+        """CLIENT_APP_* / CLIENT_ENVIRONMENT fields for a login body.
+
+        Only CLIENT_ENVIRONMENT.APPLICATION decides IS_AGENT_ACTIVATED -
+        CLIENT_APP_ID, CLIENT_APP_VERSION and QUERY_TAG make no difference.
+        """
+        app = (AGENT_MARKER_APPLICATION if self.agent_identity == "marker"
+               else DEFAULT_APPLICATION)
+        return {
+            "CLIENT_APP_ID": "nanocortex",
+            "CLIENT_APP_VERSION": "1.0",
+            "CLIENT_ENVIRONMENT": {"APPLICATION": app, "OS": "Python"},
+        }
+
+    def get_oauth_token(self, interactive: bool = True, force: bool = False) -> str:
+        """Resolve an IS_AGENTIC OAuth access token.
+
+        Order: pre-minted token from config, then a valid cached token, then the
+        refresh grant, then the interactive browser flow. Non-interactive callers
+        get AuthRequired rather than a surprise browser popup.
+        """
+        params = self.conn_params
+        # Escape hatch: a token minted elsewhere (e.g. an external IdP fronting
+        # Snowflake, where the grant types differ from Snowflake's own).
+        preminted = params.get("oauth_token")
+        if not preminted and params.get("oauth_token_file"):
+            token_path = Path(params["oauth_token_file"]).expanduser()
+            if token_path.exists():
+                preminted = token_path.read_text().strip()
+        if preminted:
+            return preminted
+
+        client_id = params.get("oauth_client_id")
+        client_secret = params.get("oauth_client_secret")
+        if not client_id or not client_secret:
+            raise ValueError(
+                "agent_identity = \"oauth\" needs oauth_client_id and "
+                "oauth_client_secret in the connection (from "
+                "SYSTEM$SHOW_OAUTH_CLIENT_SECRETS), or a pre-minted oauth_token"
+            )
+
+        scope = self.oauth_scope
+        key = _cache_key(self.account, client_id, scope)
+        account_url = params.get("oauth_account_url") or self.base_url
+
+        cached = None if force else cache_load_token(self.conn_name, key)
+        if cached and not token_is_expired(cached):
+            return cached["access_token"]
+        if cached and cached.get("refresh_token"):
+            try:
+                token = oauth_refresh(account_url, client_id, client_secret,
+                                      cached["refresh_token"])
+                cache_store_token(self.conn_name, key, token)
+                return token["access_token"]
+            except Exception as e:
+                print(f"{DIM}Token refresh failed ({e}); re-authenticating{RESET}")
+                cache_clear_token(self.conn_name)
+
+        if not interactive:
+            raise AuthRequired(self.conn_name)
+
+        redirect_port = int(params.get("oauth_redirect_port", 9000))
+        token = oauth_authorize(account_url, client_id, client_secret, scope,
+                                redirect_port=redirect_port)
+        cache_store_token(self.conn_name, key, token)
+        return token["access_token"]
 
     def authenticate(self) -> bool:
         account_name = self.account.upper().replace("-", "_")
         params = self.conn_params or {}
         auth_type = params.get("authenticator", "").upper()
 
+        # 0. IS_AGENTIC OAuth - takes precedence so the session is agent-marked
+        #    even when a PAT is also configured for the Agent API.
+        if self.agent_identity == "oauth":
+            try:
+                self._oauth_token = self.get_oauth_token(interactive=sys.stdin.isatty())
+            except AuthRequired as e:
+                print(f"{RED}{e}{RESET}")
+                return False
+            except Exception as e:
+                print(f"{RED}OAuth error: {e}{RESET}")
+                return False
+
+            body = {"data": {
+                "ACCOUNT_NAME": account_name,
+                **self._client_markers(),
+                "AUTHENTICATOR": "OAUTH",
+                "LOGIN_NAME": self.user, "TOKEN": self._oauth_token,
+                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+            }}
+            try:
+                req = urllib.request.Request(
+                    f"{self.base_url}/session/v1/login-request",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                if not resp.get("success"):
+                    print(f"{RED}OAuth auth failed: {resp.get('message')}{RESET}")
+                    return False
+                self.token = resp["data"]["token"]
+                return True
+            except Exception as e:
+                print(f"{RED}OAuth auth error: {e}{RESET}")
+                return False
+
         # 1. PAT Authentication
         if self.pat:
             body = {"data": {
                 "ACCOUNT_NAME": account_name,
-                "CLIENT_APP_ID": "nanocortex", "CLIENT_APP_VERSION": "1.0",
-                "CLIENT_ENVIRONMENT": {"APPLICATION": "nanocortex", "OS": "Python"},
+                **self._client_markers(),
                 "AUTHENTICATOR": "PROGRAMMATIC_ACCESS_TOKEN",
                 "LOGIN_NAME": self.user, "TOKEN": self.pat,
                 "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
@@ -582,8 +1015,7 @@ class CortexAgent:
             
             body = {"data": {
                 "ACCOUNT_NAME": account_name,
-                "CLIENT_APP_ID": "nanocortex", "CLIENT_APP_VERSION": "1.0",
-                "CLIENT_ENVIRONMENT": {"APPLICATION": "nanocortex", "OS": "Python"},
+                **self._client_markers(),
                 "AUTHENTICATOR": "SNOWFLAKE_JWT",
                 "LOGIN_NAME": self.user, "TOKEN": jwt_token,
                 "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
@@ -615,8 +1047,7 @@ class CortexAgent:
             
             body = {"data": {
                 "ACCOUNT_NAME": account_name,
-                "CLIENT_APP_ID": "nanocortex", "CLIENT_APP_VERSION": "1.0",
-                "CLIENT_ENVIRONMENT": {"APPLICATION": "nanocortex", "OS": "Python"},
+                **self._client_markers(),
                 "AUTHENTICATOR": "OAUTH",
                 "LOGIN_NAME": self.user, "TOKEN": wif_token,
                 "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
@@ -638,30 +1069,6 @@ class CortexAgent:
                 return False
 
         # 4. External Browser Authentication (default fallback)
-            body = {"data": {
-                "ACCOUNT_NAME": account_name,
-                "CLIENT_APP_ID": "nanocortex", "CLIENT_APP_VERSION": "1.0",
-                "CLIENT_ENVIRONMENT": {"APPLICATION": "nanocortex", "OS": "Python"},
-                "AUTHENTICATOR": "PROGRAMMATIC_ACCESS_TOKEN",
-                "LOGIN_NAME": self.user, "TOKEN": self.pat,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
-            }}
-            try:
-                req = urllib.request.Request(
-                    f"{self.base_url}/session/v1/login-request",
-                    data=json.dumps(body).encode(),
-                    headers={"Content-Type": "application/json"},
-                )
-                resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
-                if not resp.get("success"):
-                    print(f"{RED}Auth failed: {resp.get('message')}{RESET}")
-                    return False
-                self.token = resp["data"]["token"]
-                return True
-            except Exception as e:
-                print(f"{RED}Auth error: {e}{RESET}")
-                return False
-
         class _CBState:
             def __init__(self) -> None:
                 self.params: Dict[str, str] = {}
@@ -757,8 +1164,7 @@ class CortexAgent:
             exchange_url = f"{self.base_url}/session/v1/login-request?requestId={request_id}&request_guid={uuid.uuid4()}"
             exchange_body = {"data": {
                 "ACCOUNT_NAME": account_name,
-                "CLIENT_APP_ID": "nanocortex", "CLIENT_APP_VERSION": "1.0",
-                "CLIENT_ENVIRONMENT": {"APPLICATION": "nanocortex", "OS": "Python"},
+                **self._client_markers(),
                 "AUTHENTICATOR": "EXTERNALBROWSER",
                 "LOGIN_NAME": self.user,
                 "TOKEN": token,
@@ -876,6 +1282,75 @@ class CortexAgent:
         
         return "\n".join(lines)
 
+    def _probe_agent_status_rest(self) -> Optional[Dict[str, str]]:
+        """Run the agent-status probe on the Agent API session (REST path)."""
+        body = {
+            "sqlText": AGENT_STATUS_SQL,
+            "asyncExec": False,
+            "sequenceId": 0,
+            "isInternal": False,
+            "describeOnly": False,
+            "parameters": {"MULTI_STATEMENT_COUNT": 1},
+            "querySubmissionTime": int(time.time() * 1000),
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/queries/v1/query-request?requestId={uuid.uuid4()}",
+            data=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f'Snowflake Token="{self.token}"',
+            },
+            method="POST",
+        )
+        try:
+            resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
+            row = resp.get("data", {}).get("rowset", [[]])[0]
+        except Exception:
+            return None
+        if not row:
+            return None
+        return {
+            "is_agent_activated": row[0] if len(row) > 0 else None,
+            "agent_type": row[1] if len(row) > 1 else None,
+            "user": row[2] if len(row) > 2 else None,
+            "role": row[3] if len(row) > 3 else None,
+        }
+
+    def _probe_agent_status_connector(self) -> Optional[Dict[str, str]]:
+        """Run the same probe on the connector's own session, if one exists."""
+        if not HAS_SF_CONNECTOR or self._connector_failed:
+            return None
+        conn = self._get_sf_connection()
+        if not conn:
+            return None
+        try:
+            cursor = conn.cursor()
+            cursor.execute(AGENT_STATUS_SQL)
+            row = cursor.fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        return {
+            "is_agent_activated": row[0],
+            "agent_type": row[1],
+            "user": row[2],
+            "role": row[3],
+        }
+
+    def probe_agent_status(self, include_connector: bool = False) -> Dict[str, Optional[Dict]]:
+        """Check whether this session is actually agent-activated.
+
+        Checked separately per session because the Agent API session and the
+        connector session are independent logins and can disagree.
+        """
+        status = {"rest": self._probe_agent_status_rest(), "connector": None}
+        if include_connector:
+            status["connector"] = self._probe_agent_status_connector()
+        self.agent_status = status["rest"]
+        return status
+
     def _build_coding_agent_config(self, use_web_search_passthrough: bool = False) -> Dict:
         """Build the CodingAgent experimental config block."""
         account_locator = self.account.upper().replace("-", "_")
@@ -932,7 +1407,16 @@ class CortexAgent:
             params = self.conn_params
             auth = params.get("authenticator", "").upper() if params else ""
             
-            if auth == "EXTERNALBROWSER":
+            if self.agent_identity == "oauth":
+                # The connector opens its own session, so it needs the same
+                # IS_AGENTIC OAuth token - otherwise SQL run through the
+                # connector is NOT agent-activated while the Agent API session
+                # is, and masking would differ by code path.
+                token = self._oauth_token or self.get_oauth_token(
+                    interactive=sys.stdin.isatty())
+                kwargs["authenticator"] = "oauth"
+                kwargs["token"] = token
+            elif auth == "EXTERNALBROWSER":
                 # Let connector do its own browser auth (separate from Agent API auth)
                 kwargs["authenticator"] = "externalbrowser"
             elif auth == "PROGRAMMATIC_ACCESS_TOKEN":
@@ -956,6 +1440,11 @@ class CortexAgent:
             else:
                 # Default: external browser
                 kwargs["authenticator"] = "externalbrowser"
+            
+            # Carry the agent marker onto the connector's own session too. The
+            # connector maps `application` to CLIENT_ENVIRONMENT.APPLICATION.
+            if self.agent_identity == "marker":
+                kwargs["application"] = AGENT_MARKER_APPLICATION
             
             # Optional connection params
             for key in ("warehouse", "database", "schema", "role"):
@@ -1348,7 +1837,120 @@ def get_term_width() -> int:
         return 80
 
 
+def is_agent_activated(status: Optional[Dict[str, str]]) -> bool:
+    """Whether a probe result means the session is agent-activated.
+
+    The two SQL paths disagree on representation: /queries/v1/query-request
+    returns 1/0 while the connector returns the strings 'TRUE'/'FALSE'. Accept
+    both, or an activated session reads as inactive depending on code path.
+    """
+    if not status:
+        return False
+    raw = status.get("is_agent_activated")
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().upper() in ("TRUE", "1", "T", "YES")
+
+
+def format_agent_status(status: Optional[Dict[str, str]], requested: str) -> str:
+    """One-line rendering of an agent-status probe."""
+    if not status:
+        return f"{YELLOW}unknown (probe failed){RESET}"
+    agent_type = status.get("agent_type") or "NULL"
+    if is_agent_activated(status):
+        return f"{GREEN}{agent_type}{RESET}"
+    if requested != "off":
+        # Loudly wrong: the user asked for an agent session and did not get one,
+        # so any masking they expect to be in force is not.
+        return f"{RED}not activated{RESET} {DIM}(requested '{requested}'){RESET}"
+    return f"{DIM}not activated{RESET}"
+
+
+def cmd_auth(argv: List[str]) -> int:
+    """`nanocortex.py auth <login|status|logout>` - manage cached OAuth tokens."""
+    parser = argparse.ArgumentParser(
+        prog="nanocortex.py auth",
+        description="Manage cached IS_AGENTIC OAuth tokens for agent identity",
+    )
+    parser.add_argument("action", choices=("login", "status", "logout"))
+    parser.add_argument("-c", "--connection",
+                        help="Connection name from ~/.snowflake/connections.toml")
+    parser.add_argument("-r", "--agent-role",
+                        help="Role to bind the token to (session:role:<ROLE>)")
+    parser.add_argument("--force", action="store_true",
+                        help="Ignore any cached token and re-run the flow")
+    parser.add_argument("--all", action="store_true",
+                        help="logout: drop every cached token")
+    args = parser.parse_args(argv)
+
+    if args.action == "status":
+        entries = cache_status()
+        if not entries:
+            print(f"{DIM}No cached tokens ({token_cache_path()}){RESET}")
+            return 0
+        print(f"{BOLD}Cached tokens{RESET} {DIM}({token_cache_path()}){RESET}")
+        for name, entry in sorted(entries.items()):
+            token = entry.get("token", {})
+            expires_at = token.get("expires_at")
+            if expires_at is None:
+                state = f"{DIM}no expiry reported{RESET}"
+            elif token_is_expired(token):
+                state = (f"{YELLOW}expired{RESET}"
+                         if not token.get("refresh_token")
+                         else f"{YELLOW}expired (refreshable){RESET}")
+            else:
+                mins = int((float(expires_at) - time.time()) / 60)
+                state = f"{GREEN}valid{RESET} {DIM}(~{mins}m left){RESET}"
+            scope = token.get("scope") or "(no scope)"
+            print(f"  {name}: {state} {DIM}scope={scope}{RESET}")
+        return 0
+
+    if args.action == "logout":
+        if args.all:
+            cache_clear_token(None)
+            print(f"{GREEN}Dropped all cached tokens{RESET}")
+            return 0
+        _, resolved = get_connection_params(args.connection)
+        cache_clear_token(resolved)
+        print(f"{GREEN}Dropped cached token for '{resolved}'{RESET}")
+        return 0
+
+    # login
+    try:
+        agent = CortexAgent.from_connection(
+            args.connection, agent_identity="oauth", agent_role=args.agent_role)
+    except ValueError as e:
+        print(f"{RED}{e}{RESET}")
+        return 1
+
+    scope = agent.oauth_scope or "(no scope - token keeps the user's default role)"
+    print(f"{DIM}Connection: {agent.conn_name} | Scope: {scope}{RESET}")
+    try:
+        agent.get_oauth_token(interactive=True, force=args.force)
+    except Exception as e:
+        print(f"{RED}Login failed: {e}{RESET}")
+        return 1
+    print(f"{GREEN}Token cached{RESET} {DIM}({token_cache_path()}){RESET}")
+
+    # Confirm the token actually produces an agent session - a cached token that
+    # does not activate the agent is worse than no token at all.
+    if not agent.authenticate():
+        return 1
+    status = agent.probe_agent_status()
+    print(f"Agent: {format_agent_status(status['rest'], 'oauth')}")
+    if status["rest"]:
+        print(f"{DIM}  User: {status['rest'].get('user')} | "
+              f"Role: {status['rest'].get('role')}{RESET}")
+    return 0
+
+
 def main():
+    # `auth` is a subcommand, but a bare invocation (and every existing flag)
+    # must still launch the REPL - so dispatch on argv rather than restructuring
+    # the flag parser into subparsers.
+    if len(sys.argv) > 1 and sys.argv[1] == "auth":
+        sys.exit(cmd_auth(sys.argv[2:]))
+
     parser = argparse.ArgumentParser(
         description="nanocortex - Snowflake Cortex Agent Coding Assistant",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1392,6 +1994,18 @@ def main():
         action="store_true",
         help="Disable self-correction/reflection mode (default: enabled)"
     )
+    parser.add_argument(
+        "--agent-identity",
+        choices=AGENT_IDENTITY_MODES,
+        default=None,
+        help=("Present this session as an AI agent so agent-aware masking policies "
+              "apply (default: off). 'marker' yields CORTEX_LITE_AGENT; "
+              "'service_agent' and 'oauth' yield EXTERNAL_AGENT")
+    )
+    parser.add_argument(
+        "--agent-role",
+        help="Role to bind an OAuth agent token to (session:role:<ROLE>)"
+    )
     args = parser.parse_args()
     
     if args.list_connections:
@@ -1414,7 +2028,9 @@ warehouse = "MY_WH"
     
     # Try to create agent from connection
     try:
-        agent = CortexAgent.from_connection(args.connection, model=args.model)
+        agent = CortexAgent.from_connection(
+            args.connection, model=args.model,
+            agent_identity=args.agent_identity, agent_role=args.agent_role)
         conn_name = agent.conn_name
     except ValueError as e:
         # Fallback to environment variables
@@ -1443,7 +2059,9 @@ Options:
 """)
             return
         
-        agent = CortexAgent(account, user, pat, warehouse, model=args.model)
+        agent = CortexAgent(account, user, pat, warehouse, model=args.model,
+                            agent_identity=args.agent_identity,
+                            agent_role=args.agent_role)
         conn_name = "env"
     
     # Apply reflection setting from CLI
@@ -1458,6 +2076,13 @@ Options:
     print(f"{DIM}Authenticating...{RESET}", end=" ", flush=True)
     if not agent.authenticate(): return
     print(f"{GREEN}✓{RESET}")
+
+    # Report the real agent posture when one was requested. Showing this at
+    # startup matters because a silently non-activated session means any
+    # agent-aware masking the user expects is not actually in force.
+    if agent.agent_identity != "off":
+        status = agent.probe_agent_status()
+        print(f"{DIM}  Agent:{RESET} {format_agent_status(status['rest'], agent.agent_identity)}")
 
     print(f"{DIM}Fetching Snowflake context...{RESET}", end=" ", flush=True)
     try:
@@ -1593,6 +2218,29 @@ Options:
                 agent.reflect = not agent.reflect
                 status = f"{GREEN}ON{RESET}" if agent.reflect else f"{RED}OFF{RESET}"
                 print(f"{GREEN}⏺ Reflection: {status}{RESET}")
+                continue
+            
+            if inp == "/agent":
+                print(f"{DIM}Probing agent status...{RESET}")
+                status = agent.probe_agent_status(include_connector=True)
+                print(f"  {BOLD}Requested:{RESET} {agent.agent_identity}")
+                print(f"  {BOLD}Agent API session:{RESET} "
+                      f"{format_agent_status(status['rest'], agent.agent_identity)}")
+                if status["rest"]:
+                    print(f"{DIM}    User: {status['rest'].get('user')} | "
+                          f"Role: {status['rest'].get('role')}{RESET}")
+                if status["connector"]:
+                    print(f"  {BOLD}Connector session:{RESET} "
+                          f"{format_agent_status(status['connector'], agent.agent_identity)}")
+                    print(f"{DIM}    User: {status['connector'].get('user')} | "
+                          f"Role: {status['connector'].get('role')}{RESET}")
+                    rest_type = (status["rest"] or {}).get("agent_type")
+                    conn_type = status["connector"].get("agent_type")
+                    if rest_type != conn_type:
+                        print(f"{YELLOW}  ⚠ Sessions disagree ({rest_type} vs "
+                              f"{conn_type}) - masking differs by code path{RESET}")
+                else:
+                    print(f"{DIM}  Connector session: not in use (SQL goes over REST){RESET}")
                 continue
             
             available_models = [

@@ -93,6 +93,80 @@ python nanocortex.py -c myconnection -d MY_DATABASE -s MY_SCHEMA --role ANALYST
 | **WIF** | `authenticator = "WIF"` + `wif_provider = "auto"` (or gcp/azure/aws) |
 | **Browser** | `authenticator = "EXTERNALBROWSER"` (default fallback) |
 
+## Agent Identity
+
+Snowflake can mark a session as agent-driven, which masking policies branch on via
+`SYS_CONTEXT('SNOWFLAKE$CURRENT', 'IS_AGENT_ACTIVATED')`. That lets the same user
+see masked values when reading through nanocortex and raw values when querying
+directly. Off by default — nanocortex sessions are ordinary sessions unless you
+opt in.
+
+```bash
+python nanocortex.py -c myconnection --agent-identity marker
+```
+
+| Mode | Mechanism | `AGENT_TYPE` | Setup needed |
+|------|-----------|--------------|--------------|
+| `off` (default) | none | `NULL` | none |
+| `marker` | presents as `cortex_code_cli` at login | `CORTEX_LITE_AGENT` | none |
+| `service_agent` | key-pair JWT as a `TYPE = SERVICE_AGENT` user | `EXTERNAL_AGENT` | create the user |
+| `oauth` | authorization code flow against an `IS_AGENTIC = TRUE` integration | `EXTERNAL_AGENT` | create the integration |
+
+Set it per connection instead of per invocation:
+
+```toml
+[myconnection]
+account = "myorg-myaccount"
+user = "me@example.com"
+agent_identity = "oauth"
+oauth_client_id = "..."       # from SYSTEM$SHOW_OAUTH_CLIENT_SECRETS
+oauth_client_secret = "..."
+oauth_redirect_port = 9000    # must match OAUTH_REDIRECT_URI
+agent_role = "ANALYST"        # binds the token to session:role:ANALYST
+```
+
+`agent_role` is the part that actually constrains the agent: it scopes the token
+at mint time, unlike `--role`, which only switches context after login.
+
+For `oauth`, log in once per token lifetime — the access and refresh tokens are
+cached in `$XDG_STATE_HOME/nanocortex/tokens.json` (mode `0600`) and refreshed
+automatically:
+
+```bash
+python nanocortex.py auth login -c myconnection   # run the browser flow
+python nanocortex.py auth status                  # per-connection cache state
+python nanocortex.py auth logout -c myconnection  # drop it (--all for every one)
+```
+
+Non-interactive runs (piped input, `-p`) never block on a browser — they fail
+with a message pointing at `auth login`.
+
+Check what you actually got, any time, with `/agent`. It probes both the Agent API
+session and the connector session, since those are separate logins:
+
+```
+> /agent
+  Requested: oauth
+  Agent API session: EXTERNAL_AGENT
+    User: ME@EXAMPLE.COM | Role: ANALYST
+  Connector session: EXTERNAL_AGENT
+    User: ME@EXAMPLE.COM | Role: ANALYST
+```
+
+The same line appears at startup whenever a mode is requested, and reads
+`not activated` in red if the session did not come back agent-marked — worth
+heeding, because it means any masking you expect is not in force.
+
+Setup SQL for all three paths, plus an example masking policy, is in
+[demo/agentic_masking.sql](demo/agentic_masking.sql).
+
+**Caveat on `marker`:** it works by presenting as `cortex_code_cli`, which relies
+on undocumented server-side behavior and could change without notice. It needs no
+account-level setup, which makes it convenient for trying agent-aware policies
+out, but `service_agent` and `oauth` are the supported configurations and the
+right choice for anything you depend on. `APPLICATION` is the sole determinant —
+`CLIENT_APP_ID`, version and `QUERY_TAG` make no difference.
+
 ## Commands
 
 | Command | Description |
@@ -105,6 +179,7 @@ python nanocortex.py -c myconnection -d MY_DATABASE -s MY_SCHEMA --role ANALYST
 | `/schema <name>` | Switch schema |
 | `/role <name>` | Switch role |
 | `/wh <name>` | Switch warehouse |
+| `/agent` | Show agent identity status for both sessions |
 | `/model` | Change model |
 | `/q`, `exit` | Quit |
 
@@ -118,7 +193,12 @@ python nanocortex.py -c myconnection -d MY_DATABASE -s MY_SCHEMA --role ANALYST
 --warehouse         Initial warehouse
 --model             Model to use (default: claude-sonnet-4-6)
 --no-reflect        Disable self-correction mode
+--agent-identity    off | marker | service_agent | oauth (default: off)
+--agent-role        Role to bind an OAuth agent token to
 ```
+
+Subcommand: `nanocortex.py auth <login|status|logout>` — see
+[Agent Identity](#agent-identity).
 
 ## Tools
 
