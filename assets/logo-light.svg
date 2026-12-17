@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 128" width="560" height="128" role="img" aria-label="nanocortex">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B2A4A"/>
+      <stop offset="1" stop-color="#11567F"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#29B5E8" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#29B5E8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g>
+    <rect width="128" height="128" rx="28" fill="url(#tile)"/>
+    <circle cx="64" cy="64" r="52" fill="url(#glow)"/>
+    <polygon points="64,24 98.64,44 98.64,84 64,104 29.36,84 29.36,44"
+             fill="none" stroke="#7FDBFF" stroke-opacity="0.3" stroke-width="2" stroke-linejoin="round"/>
+    <g stroke="#29B5E8" stroke-width="6" stroke-linecap="round" fill="none">
+      <line x1="64" y1="51" x2="64" y2="24"/>
+      <line x1="75.26" y1="57.5" x2="98.64" y2="44"/>
+      <line x1="75.26" y1="70.5" x2="98.64" y2="84"/>
+      <line x1="64" y1="77" x2="64" y2="104"/>
+      <line x1="52.74" y1="70.5" x2="29.36" y2="84"/>
+      <line x1="52.74" y1="57.5" x2="29.36" y2="44"/>
+    </g>
+    <g stroke="#29B5E8" stroke-width="4" stroke-linecap="round" fill="none">
+      <path d="M57.64 30.64 L64 37 L70.36 30.64"/>
+      <path d="M89.71 41.81 L87.38 50.5 L96.07 52.83"/>
+      <path d="M96.07 75.17 L87.38 77.5 L89.71 86.19"/>
+      <path d="M70.36 97.36 L64 91 L57.64 97.36"/>
+      <path d="M38.29 86.19 L40.62 77.5 L31.93 75.17"/>
+      <path d="M31.93 52.83 L40.62 50.5 L38.29 41.81"/>
+    </g>
+    <g fill="#E6F7FF">
+      <circle cx="64" cy="24" r="6"/>
+      <circle cx="98.64" cy="44" r="6"/>
+      <circle cx="98.64" cy="84" r="6"/>
+      <circle cx="64" cy="104" r="6"/>
+      <circle cx="29.36" cy="84" r="6"/>
+      <circle cx="29.36" cy="44" r="6"/>
+    </g>
+    <circle cx="64" cy="64" r="11" fill="#FFFFFF"/>
+    <circle cx="64" cy="64" r="5" fill="#29B5E8"/>
+  </g>
+  <text x="156" y="76" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="60" letter-spacing="-1.5">
+    <tspan fill="#29B5E8" font-weight="300">nano</tspan><tspan fill="#0B2A4A" font-weight="700">cortex</tspan>
+  </text>
+  <text x="159" y="104" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="17" fill="#57606A" letter-spacing="0.3">The Cortex Agent CLI in a single Python file</text>
+</svg>
