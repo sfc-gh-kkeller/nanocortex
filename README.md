@@ -1,13 +1,15 @@
 # nanocortex
 
-**Minimal Snowflake Cortex Agent CLI. Single Python file, ~1,600 lines.**
+**Minimal Snowflake Cortex Agent CLI. Single Python file, ~2,700 lines.**
 
 A complete coding assistant that demonstrates the Cortex Agent API — authentication, tool orchestration, SSE streaming, and the agentic loop pattern.
 
 ## Features
 
 - **Minimal dependencies** — stdlib only; optional `snowflake-connector-python` for SQL execution (falls back to REST API)
-- **Multiple auth methods** — PAT, Private Key/JWT, Workload Identity Federation (WIF), External Browser
+- **Multiple auth methods** — PAT, Private Key/JWT, Workload Identity Federation (WIF), External Browser, IS_AGENTIC OAuth
+- **Agent identity** — opt-in, so agent-aware masking policies apply to the agent's sessions ([details](#agent-identity))
+- **Restricted Session Scope** — bind every session to a privilege ceiling via OAuth token exchange ([details](#restricted-session-scope))
 - **Client-side tools** — `bash`, `read`, `write`, `edit`, `glob`, `grep`, `snowflake_sql_execute`
 - **Server-side tools** — `web_search`
 - **SSE streaming** with full tool execution loop
@@ -21,7 +23,8 @@ A complete coding assistant that demonstrates the Cortex Agent API — authentic
 
 - Python 3.8+
 - Snowflake account with Cortex Agent enabled
-- One of: PAT token, private key, WIF credentials, or browser auth
+- One of: PAT token, private key, WIF credentials, browser auth, or an IS_AGENTIC OAuth integration
+- For `--rss`: a PAT or OAuth credential (key-pair and browser logins can't be exchanged)
 
 ## Quick Start
 
@@ -92,6 +95,10 @@ python nanocortex.py -c myconnection -d MY_DATABASE -s MY_SCHEMA --role ANALYST
 | **Private Key** | `private_key_file = "~/.snowflake/rsa_key.p8"` |
 | **WIF** | `authenticator = "WIF"` + `wif_provider = "auto"` (or gcp/azure/aws) |
 | **Browser** | `authenticator = "EXTERNALBROWSER"` (default fallback) |
+| **IS_AGENTIC OAuth** | `agent_identity = "oauth"` + `oauth_client_id` / `oauth_client_secret` — see [Agent Identity](#agent-identity) |
+
+Any of the PAT or OAuth methods can additionally be bound to a
+[Restricted Session Scope](#restricted-session-scope) with `--rss`.
 
 ## Agent Identity
 
@@ -167,6 +174,91 @@ out, but `service_agent` and `oauth` are the supported configurations and the
 right choice for anything you depend on. `APPLICATION` is the sole determinant —
 `CLIENT_APP_ID`, version and `QUERY_TAG` make no difference.
 
+## Restricted Session Scope
+
+A Restricted Session Scope (RSS) is a privilege ceiling on what the agent can do in
+Snowflake. nanocortex applies one from the client side through OAuth token
+exchange: it trades your credential for a short-lived token bound to the scope, and
+opens every Snowflake session from that token.
+
+```bash
+python nanocortex.py -c myconnection --rss SNOWFLAKE\$DATA_READ_WITH_AI --agent-role ANALYST
+```
+
+`--rss` takes any of:
+
+| Value | Example |
+|-------|---------|
+| A predefined scope | `SNOWFLAKE$DATA_READ`, `SNOWFLAKE$DATA_READ_WITH_AI`, `SNOWFLAKE$DATA_READ_PROGRAM_USAGE` |
+| A scope object by three-part name | `GOVERNANCE.SCOPES.NANOCORTEX_RO` |
+| Inline YAML from a file | `@scope.yaml` (max 8,192 characters) |
+
+Or per connection, with `restricted_session_scope` (or `restricted_session_scope_file`
+for YAML), `agent_role`, and `agent_act_sub`; or `SNOWFLAKE_RESTRICTED_SESSION_SCOPE`.
+
+Sessions created from the token:
+
+- Run as you, so the ceiling is the intersection of your RBAC and the scope — it never
+  grants anything you don't already have.
+- Can't change, unset, or escalate the scope from within.
+- Are attributed to the agent named by `--act-sub` (default `nanocortex`), so they show
+  `AGENT_TYPE = EXTERNAL_AGENT` in `QUERY_HISTORY` and appear in `ACCESS_HISTORY`.
+  Don't put secrets or personal data in it.
+
+Both the Agent API session and the connector session use the scoped token —
+otherwise SQL run through the connector would get your full privileges. The startup
+banner and `/agent` report the scope Snowflake actually applied to each session (via
+`SYS_CONTEXT('SNOWFLAKE$SESSION', 'ACTIVE_RESTRICTED_SESSION_SCOPES')`), in red if
+none is active.
+
+Verified against a live account, with an ACCOUNTADMIN user: with the scope limited to
+reading one database, reads inside it succeeded and a read from another database was
+rejected with a "restricted session scope" error — on both the Agent API and the
+connector session. Both sessions reported `IS_AGENT_ACTIVATED = TRUE` and
+`AGENT_TYPE = EXTERNAL_AGENT`.
+
+Set `--agent-role`. Without it, the token uses your default role plus default
+secondary roles, which can include every role granted to you.
+
+The token lasts about an hour and has no refresh token, so nanocortex exchanges your
+credential again shortly before it expires. That also re-checks your role grants and
+the scope's current definition.
+
+**Which credentials work.** Token exchange accepts a PAT or an OAuth access token as
+the credential to trade. Key-pair (`SNOWFLAKE_JWT`) and browser SSO connections can't
+be used — nanocortex rejects them with an error rather than opening an unscoped
+session. With `--agent-identity oauth`, the IS_AGENTIC OAuth token is exchanged.
+
+### What the scope does and doesn't protect against
+
+The scope bounds what the agent's **SQL** can do. It does not stop a model that
+deliberately goes around it, because of how token exchange works: Snowflake doesn't
+authenticate the client that calls it, so **anyone holding your credential can
+exchange it again for a token with no scope**. Snowflake's guidance is to keep that
+credential out of the agent's reach entirely.
+
+nanocortex runs the model and your credential in the same process, on the same disk:
+
+- While an RSS is active, Snowflake credential environment variables (`SNOWFLAKE_PAT`
+  and similar) are withheld from the `bash` tool.
+- Your PAT in `connections.toml`, any `token_file_path`, and the OAuth cache in
+  `~/.local/state/nanocortex/` stay readable by the `read` and `bash` tools. nanocortex
+  doesn't try to block those paths, because a denylist on a shell is trivially
+  bypassed and would only look like protection.
+
+So: RSS here is a strong guardrail against the agent *accidentally* writing to
+production or reaching beyond its task, and a full audit trail of what it did. It is
+not containment against a model that's been prompt-injected into exfiltrating your
+credential. For that, run the exchange in a separate trusted process the agent can't
+reach, and hand the agent only the scoped token.
+
+**Temporary tables are not blocked.** In testing, `CREATE TEMPORARY TABLE` succeeded
+under a read-only scope that granted no `data write`, on both the Agent API and
+connector sessions. Temporary tables vanish with the session and aren't visible to
+other sessions, so this doesn't touch persistent data, but a read-only scope isn't
+strictly read-only. This isn't mentioned in the RSS documentation; treat it as
+observed behavior that may change.
+
 ## Commands
 
 | Command | Description |
@@ -179,23 +271,31 @@ right choice for anything you depend on. `APPLICATION` is the sole determinant �
 | `/schema <name>` | Switch schema |
 | `/role <name>` | Switch role |
 | `/wh <name>` | Switch warehouse |
-| `/agent` | Show agent identity status for both sessions |
+| `/agent` | Show agent identity and active scope for both sessions |
 | `/model` | Change model |
 | `/q`, `exit` | Quit |
 
 ## CLI Options
 
 ```
--c, --connection    Connection name from connections.toml
--d, --database      Initial database
--s, --schema        Initial schema
---role              Initial role
---warehouse         Initial warehouse
---model             Model to use (default: claude-sonnet-4-6)
---no-reflect        Disable self-correction mode
---agent-identity    off | marker | service_agent | oauth (default: off)
---agent-role        Role to bind an OAuth agent token to
+-c, --connection         Connection name from connections.toml (default connection if omitted)
+-l, --list-connections   List available connections and exit
+-m, --model              Model to use (default: auto)
+-d, --database           Database to USE at startup
+-s, --schema             Schema to USE at startup
+-r, --role               Role to USE at startup
+-w, --warehouse          Warehouse to USE at startup
+-p, --prompt             Run a single prompt and exit (non-interactive)
+--no-reflect             Disable self-correction mode
+--agent-identity         off | marker | service_agent | oauth (default: off)
+--agent-role             Role to bind an OAuth or RSS token to
+--rss                    Restricted Session Scope: predefined, DB.SCHEMA.SCOPE, or @file.yaml
+--act-sub                Agent identifier for RSS sessions (default: nanocortex)
 ```
+
+Environment variables: `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`,
+`SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_AGENT_IDENTITY`, `SNOWFLAKE_RESTRICTED_SESSION_SCOPE`,
+and `NANOCORTEX_TOKEN_CACHE` (OAuth token cache path).
 
 Subcommand: `nanocortex.py auth <login|status|logout>` — see
 [Agent Identity](#agent-identity).
@@ -258,7 +358,9 @@ Clarify or press Enter to stop: only show me the orders table schema
 
 ## How It Works
 
-1. **Authenticate** — Get session token via PAT, JWT, WIF, or browser OAuth
+1. **Authenticate** — Get session token via PAT, JWT, WIF, browser, or OAuth. With `--rss`,
+   first exchange the credential at `/oauth/token` for a token bound to the scope, and open
+   every session from that
 2. **Send message** — POST to `/api/v2/cortex/agent:run` with SSE streaming
 3. **Process events** — Handle `response.text.delta`, `response.tool_use`, `response.tool_result`
 4. **Execute tools** — Run client-side tools locally, collect results
@@ -269,6 +371,8 @@ Clarify or press Enter to stop: only show me the orders table schema
 
 - [Snowflake Cortex Documentation](https://docs.snowflake.com/en/user-guide/snowflake-cortex)
 - [Programmatic Access Tokens](https://docs.snowflake.com/en/user-guide/admin-pat)
+- [Restricted Session Scope for agents](https://docs.snowflake.com/en/user-guide/restricted-session-scope)
+- [OAuth token exchange for agent delegation](https://docs.snowflake.com/en/user-guide/oauth-token-exchange)
 
 ## License
 

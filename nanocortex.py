@@ -97,6 +97,36 @@ AGENT_STATUS_SQL = (
     "CURRENT_USER() AS current_user, CURRENT_ROLE() AS current_role"
 )
 
+# ---------------------------------------------------------------------------
+# Restricted Session Scope (RSS), client-initiated via OAuth token exchange
+#
+# The client trades its own credential (the "subject token") for a short-lived
+# delegated token bound to an RSS. Every session created from that token runs as
+# the user, inside the RSS ceiling, attributed to the agent named in `act`, and
+# can't change, unset or escalate the scope from within. The token lasts about
+# an hour, has no refresh token, and can't itself be exchanged again.
+#
+# The ceiling only holds while the agent can't reach the subject token: anyone
+# holding it can exchange it again for a token with no RSS. See the README.
+TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
+SUBJECT_TOKEN_TYPE_PAT = "programmatic_access_token"
+SUBJECT_TOKEN_TYPE_OAUTH = "urn:ietf:params:oauth:token-type:access_token"
+RSS_PREDEFINED = (
+    "SNOWFLAKE$DATA_READ",
+    "SNOWFLAKE$DATA_READ_WITH_AI",
+    "SNOWFLAKE$DATA_READ_PROGRAM_USAGE",
+)
+RSS_INLINE_MAX_CHARS = 8192
+DELEGATED_TOKEN_DEFAULT_TTL = 3600  # docs: one hour; response carries no expires_in
+DEFAULT_ACT_SUB = "nanocortex"
+
+RSS_STATUS_SQL = "SELECT SYS_CONTEXT('SNOWFLAKE$SESSION', 'ACTIVE_RESTRICTED_SESSION_SCOPES')"
+
+# Environment variables withheld from the bash tool while an RSS is active, so the
+# model can't trivially read the subject token out of its own environment.
+TOOL_ENV_SCRUB_PATTERN = re.compile(r"^SNOWFLAKE_.*(TOKEN|PAT|PASSWORD|SECRET|PRIVATE_KEY)", re.I)
+TOOL_ENV_SCRUB_ACTIVE = False
+
 # Try to import snowflake.connector for SQL execution (preferred method)
 try:
     import snowflake.connector
@@ -312,6 +342,14 @@ def generate_jwt_token(account: str, user: str, private_key_path: str, private_k
 # ---------------------------------------------------------------------------
 
 EXPIRY_SKEW_SECONDS = 60  # refresh this far ahead of actual expiry
+
+
+class ConfigError(ValueError):
+    """A connection was found but its settings are invalid.
+
+    Subclasses ValueError for existing callers, but lets main() tell a bad
+    setting apart from a missing connection.
+    """
 
 
 class AuthRequired(Exception):
@@ -570,6 +608,117 @@ def oauth_authorize(account_url: str, client_id: str, client_secret: str,
 
 
 # ---------------------------------------------------------------------------
+# Restricted Session Scope via OAuth token exchange
+# ---------------------------------------------------------------------------
+
+_RSS_FQN = re.compile(r'^("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(\.("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)){2}$')
+
+
+def resolve_rss(value: str) -> str:
+    """Validate an RSS reference and return what goes in the `rss` field.
+
+    Accepts a predefined scope name, a three-part FQN of an RSS object, an
+    inline YAML definition, or `@path` to a YAML file. Snowflake validates the
+    scope itself at exchange time; this only catches what we can tell locally,
+    so a malformed value fails with a clear message instead of a bare 400.
+    """
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("restricted session scope is empty")
+    if value.startswith("@"):
+        path = Path(value[1:]).expanduser()
+        try:
+            value = path.read_text()
+        except OSError as e:
+            raise ValueError(f"cannot read restricted session scope file {path}: {e}") from e
+    if "\n" in value.strip():
+        # Inline YAML. Snowflake requires it to span more than one line.
+        if len(value) > RSS_INLINE_MAX_CHARS:
+            raise ValueError(
+                f"inline restricted session scope is {len(value)} characters "
+                f"(max {RSS_INLINE_MAX_CHARS})")
+        return value if value.endswith("\n") else value + "\n"
+    if value.upper() in RSS_PREDEFINED:
+        return value.upper()
+    if _RSS_FQN.match(value):
+        return value
+    raise ValueError(
+        f"'{value}' is not a predefined scope ({', '.join(RSS_PREDEFINED)}), "
+        "a three-part name like DB.SCHEMA.SCOPE, or multi-line inline YAML "
+        "(use @file.yaml to load one)")
+
+
+def jwt_expiry(token: str) -> Optional[float]:
+    """Read `exp` from a JWT payload without verifying it.
+
+    Only used to schedule re-exchange; Snowflake remains the judge of validity.
+    Returns None when the token isn't a JWT we can parse.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+        return float(exp) if exp is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def exchange_token_for_rss(account_url: str, subject_token: str, subject_token_type: str,
+                           rss: str, act_sub: str, role: Optional[str] = None) -> Dict:
+    """Exchange a subject token for a delegated token bound to an RSS.
+
+    Always sends `act` with type `agent`: that marks the sessions agentic and
+    attributes them in QUERY_HISTORY / ACCESS_HISTORY. Without it the token is
+    still bounded by the RSS but isn't recorded as agent activity.
+    """
+    form = {
+        "grant_type": TOKEN_EXCHANGE_GRANT,
+        "subject_token": subject_token,
+        "subject_token_type": subject_token_type,
+        "authorization_details": json.dumps([{"type": "snowflake-rss.v1", "rss": rss}]),
+        "act": json.dumps({"sub": act_sub, "type": "agent"}),
+    }
+    if role:
+        # Without scope, sessions use the user's default role plus default
+        # secondary roles, which can include every role granted to the user.
+        form["scope"] = f"session:role:{role}"
+    req = urllib.request.Request(
+        f"{account_url.rstrip('/')}/oauth/token",
+        data=urllib.parse.urlencode(form).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        body = urllib.request.urlopen(req, timeout=30).read().decode().strip()
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode(errors="replace").strip()[:300]
+        except Exception:
+            pass
+        reason = {
+            400: "request rejected - check the scope definition and role",
+            401: "subject token or requested role isn't valid for this user",
+        }.get(e.code, "token exchange failed")
+        raise RuntimeError(f"HTTP {e.code}: {reason}" + (f" ({detail})" if detail else "")) from e
+
+    # The success body is the bare token, served as application/json but not JSON.
+    if not body or body.startswith("{"):
+        raise RuntimeError(f"unexpected token exchange response: {body[:200]}")
+    expires_at = jwt_expiry(body) or (time.time() + DELEGATED_TOKEN_DEFAULT_TTL)
+    return {"access_token": body, "expires_at": expires_at}
+
+
+def tool_environment() -> Optional[Dict[str, str]]:
+    """Environment for tool subprocesses; None means inherit unchanged."""
+    if not TOOL_ENV_SCRUB_ACTIVE:
+        return None
+    return {k: v for k, v in os.environ.items() if not TOOL_ENV_SCRUB_PATTERN.match(k)}
+
+
+# ---------------------------------------------------------------------------
 # Workload Identity Federation (WIF) - Cloud Provider Token Fetching
 # ---------------------------------------------------------------------------
 
@@ -726,7 +875,8 @@ def grep_files(args: Dict) -> str:
 
 
 def run_bash(args: Dict) -> str:
-    proc = subprocess.Popen(args["command"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen(args["command"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, env=tool_environment())
     out = []
     try:
         while True:
@@ -777,7 +927,9 @@ class CortexAgent:
     @classmethod
     def from_connection(cls, conn_name: Optional[str] = None, model: str = "auto",
                         agent_identity: Optional[str] = None,
-                        agent_role: Optional[str] = None) -> "CortexAgent":
+                        agent_role: Optional[str] = None,
+                        rss: Optional[str] = None,
+                        act_sub: Optional[str] = None) -> "CortexAgent":
         """Create agent from a named connection in connections.toml."""
         params, resolved_name = get_connection_params(conn_name)
         if not params:
@@ -810,13 +962,16 @@ class CortexAgent:
             model=model,
             agent_identity=agent_identity,
             agent_role=agent_role,
+            rss=rss,
+            act_sub=act_sub,
         )
         return agent
     
     def __init__(self, account: str, user: str, pat: Optional[str] = None, 
                  warehouse: str = None, conn_params: Dict = None, conn_name: str = None,
                  model: str = "auto", agent_identity: Optional[str] = None,
-                 agent_role: Optional[str] = None):
+                 agent_role: Optional[str] = None, rss: Optional[str] = None,
+                 act_sub: Optional[str] = None):
         self.account = account
         self.user = user
         self.pat = pat
@@ -842,13 +997,30 @@ class CortexAgent:
             or "off"
         ).strip().lower()
         if self.agent_identity not in AGENT_IDENTITY_MODES:
-            raise ValueError(
+            raise ConfigError(
                 f"Invalid agent identity '{self.agent_identity}' "
                 f"(expected one of: {', '.join(AGENT_IDENTITY_MODES)})"
             )
         self.agent_role = agent_role or self.conn_params.get("agent_role")
         self._oauth_token: Optional[str] = None  # IS_AGENTIC OAuth access token
         self.agent_status: Optional[Dict[str, str]] = None  # last probe result
+        # Restricted Session Scope: CLI flag > connections.toml > env var > none.
+        # A *_file key loads inline YAML, which a one-line TOML value can't hold.
+        rss_raw = (
+            rss
+            or self.conn_params.get("restricted_session_scope")
+            or ("@" + self.conn_params["restricted_session_scope_file"]
+                if self.conn_params.get("restricted_session_scope_file") else None)
+            or os.environ.get("SNOWFLAKE_RESTRICTED_SESSION_SCOPE")
+        )
+        try:
+            self.rss: Optional[str] = resolve_rss(rss_raw) if rss_raw else None
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        self.act_sub = (act_sub or self.conn_params.get("agent_act_sub") or DEFAULT_ACT_SUB).strip()
+        if not self.act_sub:
+            raise ConfigError("agent act identifier (act_sub) can't be empty")
+        self._delegated: Optional[Dict] = None  # {access_token, expires_at}
 
     @property
     def base_url(self) -> str:
@@ -935,10 +1107,95 @@ class CortexAgent:
         cache_store_token(self.conn_name, key, token)
         return token["access_token"]
 
+    def _login_oauth(self, access_token: str, label: str) -> bool:
+        """Open the Agent API session with an OAuth access token."""
+        body = {"data": {
+            "ACCOUNT_NAME": self.account.upper().replace("-", "_"),
+            **self._client_markers(),
+            "AUTHENTICATOR": "OAUTH",
+            "LOGIN_NAME": self.user, "TOKEN": access_token,
+            "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+        }}
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/session/v1/login-request",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
+            if not resp.get("success"):
+                print(f"{RED}{label} auth failed: {resp.get('message')}{RESET}")
+                return False
+            self.token = resp["data"]["token"]
+            return True
+        except Exception as e:
+            print(f"{RED}{label} auth error: {e}{RESET}")
+            return False
+
+    def _rss_subject_token(self) -> Tuple[str, str]:
+        """The credential to exchange for an RSS-bound token, and its type.
+
+        Token exchange accepts PATs and OAuth access tokens. Key-pair JWTs and
+        browser SSO sessions aren't valid subject tokens, so those connections
+        can't be scoped this way.
+        """
+        if self.agent_identity == "oauth":
+            return self.get_oauth_token(interactive=sys.stdin.isatty()), SUBJECT_TOKEN_TYPE_OAUTH
+        if self.pat:
+            return self.pat, SUBJECT_TOKEN_TYPE_PAT
+        raise ConfigError(
+            "a restricted session scope needs a PAT or OAuth credential to exchange; "
+            "key-pair (SNOWFLAKE_JWT) and EXTERNALBROWSER connections can't be used as subject tokens")
+
+    def _exchange_for_rss(self) -> None:
+        """Mint a fresh RSS-bound delegated token and open a session with it."""
+        subject_token, subject_type = self._rss_subject_token()
+        role = self.agent_role or self.conn_params.get("role")
+        self._delegated = exchange_token_for_rss(
+            self.base_url, subject_token, subject_type, self.rss, self.act_sub, role)
+        # The connector's session belongs to the old token; reopen it on next use.
+        self._sf_conn = None
+        if not self._login_oauth(self._delegated["access_token"], "RSS"):
+            self._delegated = None
+            raise RuntimeError("could not open a session with the RSS-bound token")
+
+    def _ensure_rss_fresh(self) -> None:
+        """Re-exchange before the delegated token expires.
+
+        Snowflake issues no refresh token for these, so renewal means exchanging
+        the subject token again - which also re-checks the user's role grants and
+        the scope's current definition.
+        """
+        if self.rss and self._delegated and token_is_expired(self._delegated):
+            print(f"{DIM}RSS token expiring, re-exchanging...{RESET}")
+            self._exchange_for_rss()
+
+    def _authenticate_with_rss(self) -> bool:
+        global TOOL_ENV_SCRUB_ACTIVE
+        try:
+            self._exchange_for_rss()
+        except AuthRequired as e:
+            print(f"{RED}{e}{RESET}")
+            return False
+        except Exception as e:
+            print(f"{RED}Restricted session scope error: {e}{RESET}")
+            return False
+        if not (self.agent_role or self.conn_params.get("role")):
+            print(f"{YELLOW}No role set for the RSS token: sessions get the default role and "
+                  f"default secondary roles. Set --agent-role to pin one.{RESET}")
+        # Withhold credential env vars from tool subprocesses from here on.
+        TOOL_ENV_SCRUB_ACTIVE = True
+        return True
+
     def authenticate(self) -> bool:
         account_name = self.account.upper().replace("-", "_")
         params = self.conn_params or {}
         auth_type = params.get("authenticator", "").upper()
+
+        # RSS first: every session must come from the scoped token, so no other
+        # path may open an unscoped one.
+        if self.rss:
+            return self._authenticate_with_rss()
 
         # 0. IS_AGENTIC OAuth - takes precedence so the session is agent-marked
         #    even when a PAT is also configured for the Agent API.
@@ -951,29 +1208,7 @@ class CortexAgent:
             except Exception as e:
                 print(f"{RED}OAuth error: {e}{RESET}")
                 return False
-
-            body = {"data": {
-                "ACCOUNT_NAME": account_name,
-                **self._client_markers(),
-                "AUTHENTICATOR": "OAUTH",
-                "LOGIN_NAME": self.user, "TOKEN": self._oauth_token,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
-            }}
-            try:
-                req = urllib.request.Request(
-                    f"{self.base_url}/session/v1/login-request",
-                    data=json.dumps(body).encode(),
-                    headers={"Content-Type": "application/json"},
-                )
-                resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
-                if not resp.get("success"):
-                    print(f"{RED}OAuth auth failed: {resp.get('message')}{RESET}")
-                    return False
-                self.token = resp["data"]["token"]
-                return True
-            except Exception as e:
-                print(f"{RED}OAuth auth error: {e}{RESET}")
-                return False
+            return self._login_oauth(self._oauth_token, "OAuth")
 
         # 1. PAT Authentication
         if self.pat:
@@ -1197,6 +1432,7 @@ class CortexAgent:
                 pass
 
     def _stream(self, body: Dict, timeout: int = 180) -> Iterator[Dict]:
+        self._ensure_rss_fresh()
         req = urllib.request.Request(
             f"{self.base_url}/api/v2/cortex/agent:run",
             data=json.dumps(body).encode(),
@@ -1228,6 +1464,10 @@ class CortexAgent:
 
     def execute_sql_direct(self, sql: str, timeout: int = 60) -> str:
         """Execute SQL directly via Snowflake REST API (client-side execution)."""
+        try:
+            self._ensure_rss_fresh()
+        except Exception as e:
+            return f"error: restricted session scope renewal failed: {e}"
         request_id = str(uuid.uuid4())
         query_url = f"{self.base_url}/queries/v1/query-request?requestId={request_id}&request_guid={uuid.uuid4()}"
         
@@ -1284,8 +1524,24 @@ class CortexAgent:
 
     def _probe_agent_status_rest(self) -> Optional[Dict[str, str]]:
         """Run the agent-status probe on the Agent API session (REST path)."""
+        try:
+            self._ensure_rss_fresh()
+        except Exception:
+            return None
+        row = self._rest_first_row(AGENT_STATUS_SQL)
+        if not row:
+            return None
+        return {
+            "is_agent_activated": row[0] if len(row) > 0 else None,
+            "agent_type": row[1] if len(row) > 1 else None,
+            "user": row[2] if len(row) > 2 else None,
+            "role": row[3] if len(row) > 3 else None,
+        }
+
+    def _rest_first_row(self, sql: str) -> Optional[List]:
+        """First result row of `sql` on the Agent API session, or None on failure."""
         body = {
-            "sqlText": AGENT_STATUS_SQL,
+            "sqlText": sql,
             "asyncExec": False,
             "sequenceId": 0,
             "isInternal": False,
@@ -1305,17 +1561,38 @@ class CortexAgent:
         )
         try:
             resp = json.loads(urllib.request.urlopen(req, timeout=30).read())
-            row = resp.get("data", {}).get("rowset", [[]])[0]
+            rows = resp.get("data", {}).get("rowset") or []
         except Exception:
             return None
-        if not row:
+        return rows[0] if rows else None
+
+    def probe_rss(self) -> Optional[List[Dict]]:
+        """Scopes actually active on the Agent API session, as Snowflake reports them.
+
+        Returns [] when none is active and None when the probe itself failed - the
+        caller must not read a failed probe as "unrestricted".
+        """
+        try:
+            self._ensure_rss_fresh()
+        except Exception:
             return None
-        return {
-            "is_agent_activated": row[0] if len(row) > 0 else None,
-            "agent_type": row[1] if len(row) > 1 else None,
-            "user": row[2] if len(row) > 2 else None,
-            "role": row[3] if len(row) > 3 else None,
-        }
+        row = self._rest_first_row(RSS_STATUS_SQL)
+        return parse_rss_scopes(row[0]) if row else None
+
+    def probe_rss_connector(self) -> Optional[List[Dict]]:
+        """Same check on the connector's own session, where a bypass would show up."""
+        if not HAS_SF_CONNECTOR or self._connector_failed:
+            return None
+        conn = self._get_sf_connection()
+        if not conn:
+            return None
+        try:
+            cursor = conn.cursor()
+            cursor.execute(RSS_STATUS_SQL)
+            row = cursor.fetchone()
+        except Exception:
+            return None
+        return parse_rss_scopes(row[0]) if row else None
 
     def _probe_agent_status_connector(self) -> Optional[Dict[str, str]]:
         """Run the same probe on the connector's own session, if one exists."""
@@ -1407,7 +1684,16 @@ class CortexAgent:
             params = self.conn_params
             auth = params.get("authenticator", "").upper() if params else ""
             
-            if self.agent_identity == "oauth":
+            if self.rss:
+                # The connector opens its own session. It must use the RSS-bound
+                # token too: falling through to the PAT branches below would give
+                # connector SQL the user's full privileges, bypassing the scope.
+                self._ensure_rss_fresh()
+                if not self._delegated:
+                    raise RuntimeError("no RSS-bound token - authenticate first")
+                kwargs["authenticator"] = "oauth"
+                kwargs["token"] = self._delegated["access_token"]
+            elif self.agent_identity == "oauth":
                 # The connector opens its own session, so it needs the same
                 # IS_AGENTIC OAuth token - otherwise SQL run through the
                 # connector is NOT agent-activated while the Agent API session
@@ -1852,6 +2138,36 @@ def is_agent_activated(status: Optional[Dict[str, str]]) -> bool:
     return str(raw).strip().upper() in ("TRUE", "1", "T", "YES")
 
 
+def parse_rss_scopes(raw) -> Optional[List[Dict]]:
+    """Decode ACTIVE_RESTRICTED_SESSION_SCOPES: [] for none, None if unreadable."""
+    if raw in (None, "", "null", "[]"):
+        return []
+    try:
+        scopes = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    return scopes if isinstance(scopes, list) else None
+
+
+def format_rss_status(scopes: Optional[List[Dict]], requested: Optional[str]) -> str:
+    """One-line rendering of the active Restricted Session Scope probe."""
+    if scopes is None:
+        return f"{YELLOW}unknown (probe failed){RESET}"
+    if not scopes:
+        if requested:
+            # Same reasoning as format_agent_status: a missing ceiling the user
+            # asked for must be loud, because they believe they're bounded.
+            return f"{RED}none active{RESET} {DIM}(requested {_rss_label(requested)}){RESET}"
+        return f"{DIM}none{RESET}"
+    names = ", ".join(str(s.get("name") or s.get("source") or "inline") for s in scopes)
+    return f"{GREEN}{names}{RESET}"
+
+
+def _rss_label(rss: str) -> str:
+    """Short display form for a scope reference; inline YAML is summarized."""
+    return "inline YAML" if "\n" in rss else rss
+
+
 def format_agent_status(status: Optional[Dict[str, str]], requested: str) -> str:
     """One-line rendering of an agent-status probe."""
     if not status:
@@ -2006,6 +2322,18 @@ def main():
         "--agent-role",
         help="Role to bind an OAuth agent token to (session:role:<ROLE>)"
     )
+    parser.add_argument(
+        "--rss",
+        metavar="SCOPE",
+        help=("Bind every Snowflake session to a Restricted Session Scope via OAuth token "
+              "exchange: a predefined scope (SNOWFLAKE$DATA_READ, SNOWFLAKE$DATA_READ_WITH_AI, "
+              "SNOWFLAKE$DATA_READ_PROGRAM_USAGE), DB.SCHEMA.SCOPE, or @file.yaml")
+    )
+    parser.add_argument(
+        "--act-sub",
+        metavar="ID",
+        help=f"Agent identifier recorded in access history for RSS sessions (default: {DEFAULT_ACT_SUB})"
+    )
     args = parser.parse_args()
     
     if args.list_connections:
@@ -2030,8 +2358,14 @@ warehouse = "MY_WH"
     try:
         agent = CortexAgent.from_connection(
             args.connection, model=args.model,
-            agent_identity=args.agent_identity, agent_role=args.agent_role)
+            agent_identity=args.agent_identity, agent_role=args.agent_role,
+            rss=args.rss, act_sub=args.act_sub)
         conn_name = agent.conn_name
+    except ConfigError as e:
+        # A connection exists but its settings are invalid - say so, rather than
+        # falling through to "no connection found".
+        print(f"{RED}Configuration error: {e}{RESET}")
+        return
     except ValueError as e:
         # Fallback to environment variables
         account = os.environ.get("SNOWFLAKE_ACCOUNT")
@@ -2059,9 +2393,14 @@ Options:
 """)
             return
         
-        agent = CortexAgent(account, user, pat, warehouse, model=args.model,
-                            agent_identity=args.agent_identity,
-                            agent_role=args.agent_role)
+        try:
+            agent = CortexAgent(account, user, pat, warehouse, model=args.model,
+                                agent_identity=args.agent_identity,
+                                agent_role=args.agent_role,
+                                rss=args.rss, act_sub=args.act_sub)
+        except ConfigError as e:
+            print(f"{RED}Configuration error: {e}{RESET}")
+            return
         conn_name = "env"
     
     # Apply reflection setting from CLI
@@ -2080,9 +2419,14 @@ Options:
     # Report the real agent posture when one was requested. Showing this at
     # startup matters because a silently non-activated session means any
     # agent-aware masking the user expects is not actually in force.
-    if agent.agent_identity != "off":
+    # An RSS token always carries act type "agent", so it should be activated too.
+    expected_identity = "rss" if agent.rss and agent.agent_identity == "off" else agent.agent_identity
+    if expected_identity != "off":
         status = agent.probe_agent_status()
-        print(f"{DIM}  Agent:{RESET} {format_agent_status(status['rest'], agent.agent_identity)}")
+        print(f"{DIM}  Agent:{RESET} {format_agent_status(status['rest'], expected_identity)}")
+    if agent.rss:
+        print(f"{DIM}  Scope:{RESET} {format_rss_status(agent.probe_rss(), agent.rss)}"
+              f"{DIM} (act: {agent.act_sub}){RESET}")
 
     print(f"{DIM}Fetching Snowflake context...{RESET}", end=" ", flush=True)
     try:
@@ -2223,15 +2567,16 @@ Options:
             if inp == "/agent":
                 print(f"{DIM}Probing agent status...{RESET}")
                 status = agent.probe_agent_status(include_connector=True)
-                print(f"  {BOLD}Requested:{RESET} {agent.agent_identity}")
+                expected = "rss" if agent.rss and agent.agent_identity == "off" else agent.agent_identity
+                print(f"  {BOLD}Requested:{RESET} {expected}")
                 print(f"  {BOLD}Agent API session:{RESET} "
-                      f"{format_agent_status(status['rest'], agent.agent_identity)}")
+                      f"{format_agent_status(status['rest'], expected)}")
                 if status["rest"]:
                     print(f"{DIM}    User: {status['rest'].get('user')} | "
                           f"Role: {status['rest'].get('role')}{RESET}")
                 if status["connector"]:
                     print(f"  {BOLD}Connector session:{RESET} "
-                          f"{format_agent_status(status['connector'], agent.agent_identity)}")
+                          f"{format_agent_status(status['connector'], expected)}")
                     print(f"{DIM}    User: {status['connector'].get('user')} | "
                           f"Role: {status['connector'].get('role')}{RESET}")
                     rest_type = (status["rest"] or {}).get("agent_type")
@@ -2241,6 +2586,14 @@ Options:
                               f"{conn_type}) - masking differs by code path{RESET}")
                 else:
                     print(f"{DIM}  Connector session: not in use (SQL goes over REST){RESET}")
+                if agent.rss:
+                    print(f"  {BOLD}Scope (Agent API):{RESET} {format_rss_status(agent.probe_rss(), agent.rss)}")
+                    if status["connector"]:
+                        print(f"  {BOLD}Scope (connector):{RESET} "
+                              f"{format_rss_status(agent.probe_rss_connector(), agent.rss)}")
+                    if agent._delegated:
+                        mins = int((agent._delegated["expires_at"] - time.time()) / 60)
+                        print(f"{DIM}    act: {agent.act_sub} | token renews in ~{max(mins, 0)}m{RESET}")
                 continue
             
             available_models = [
