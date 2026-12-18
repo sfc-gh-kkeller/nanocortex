@@ -25,6 +25,7 @@ Environment Variables:
     SNOWFLAKE_PAT       - Programmatic Access Token
     SNOWFLAKE_WAREHOUSE - (optional) Default warehouse for SQL execution
     SNOWFLAKE_AGENT_IDENTITY - (optional) off | marker | service_agent | oauth
+    SNOWFLAKE_QUERY_TAG      - (optional) QUERY_TAG for every statement
     NANOCORTEX_TOKEN_CACHE   - (optional) Override the OAuth token cache path
 
 Usage:
@@ -121,6 +122,9 @@ DELEGATED_TOKEN_DEFAULT_TTL = 3600  # docs: one hour; response carries no expire
 DEFAULT_ACT_SUB = "nanocortex"
 
 RSS_STATUS_SQL = "SELECT SYS_CONTEXT('SNOWFLAKE$SESSION', 'ACTIVE_RESTRICTED_SESSION_SCOPES')"
+
+# Snowflake's limit for the QUERY_TAG session parameter.
+QUERY_TAG_MAX_CHARS = 2000
 
 # Environment variables withheld from the bash tool while an RSS is active, so the
 # model can't trivially read the subject token out of its own environment.
@@ -929,7 +933,8 @@ class CortexAgent:
                         agent_identity: Optional[str] = None,
                         agent_role: Optional[str] = None,
                         rss: Optional[str] = None,
-                        act_sub: Optional[str] = None) -> "CortexAgent":
+                        act_sub: Optional[str] = None,
+                        query_tag: Optional[str] = None) -> "CortexAgent":
         """Create agent from a named connection in connections.toml."""
         params, resolved_name = get_connection_params(conn_name)
         if not params:
@@ -964,6 +969,7 @@ class CortexAgent:
             agent_role=agent_role,
             rss=rss,
             act_sub=act_sub,
+            query_tag=query_tag,
         )
         return agent
     
@@ -971,7 +977,7 @@ class CortexAgent:
                  warehouse: str = None, conn_params: Dict = None, conn_name: str = None,
                  model: str = "auto", agent_identity: Optional[str] = None,
                  agent_role: Optional[str] = None, rss: Optional[str] = None,
-                 act_sub: Optional[str] = None):
+                 act_sub: Optional[str] = None, query_tag: Optional[str] = None):
         self.account = account
         self.user = user
         self.pat = pat
@@ -1021,6 +1027,12 @@ class CortexAgent:
         if not self.act_sub:
             raise ConfigError("agent act identifier (act_sub) can't be empty")
         self._delegated: Optional[Dict] = None  # {access_token, expires_at}
+        # Query tag: CLI flag > connections.toml > env var > none. Applied when each
+        # session opens, so it covers every statement on both sessions.
+        self.query_tag: Optional[str] = None
+        self.set_query_tag(
+            query_tag if query_tag is not None
+            else self.conn_params.get("query_tag") or os.environ.get("SNOWFLAKE_QUERY_TAG"))
 
     @property
     def base_url(self) -> str:
@@ -1039,6 +1051,44 @@ class CortexAgent:
             return explicit
         role = self.agent_role or self.conn_params.get("role")
         return f"session:role:{role}" if role else ""
+
+    def set_query_tag(self, tag: Optional[str]) -> None:
+        """Validate and store the tag; sessions opened from now on carry it.
+
+        Doesn't touch sessions already open - apply_query_tag() does that.
+        """
+        tag = (tag or "").strip() or None
+        if tag and len(tag) > QUERY_TAG_MAX_CHARS:
+            raise ConfigError(f"query tag is {len(tag)} characters (max {QUERY_TAG_MAX_CHARS})")
+        self.query_tag = tag
+
+    def _session_parameters(self) -> Dict:
+        """SESSION_PARAMETERS sent at login."""
+        params: Dict = {"CLIENT_REQUEST_MFA_TOKEN": False}
+        if self.query_tag:
+            params["QUERY_TAG"] = self.query_tag
+        return params
+
+    def apply_query_tag(self, tag: Optional[str]) -> Dict[str, str]:
+        """Change the tag on the sessions that are already open.
+
+        Returns a per-session result. The tag lives in session state, so each of
+        the two independent sessions has to be updated separately.
+        """
+        self.set_query_tag(tag)
+        if self.query_tag:
+            # Single quotes doubled: the tag is a string literal in the statement.
+            sql = "ALTER SESSION SET QUERY_TAG = '" + self.query_tag.replace("'", "''") + "'"
+        else:
+            sql = "ALTER SESSION UNSET QUERY_TAG"
+        results = {"rest": self.execute_sql_direct(sql)}
+        if self._sf_conn is not None:
+            try:
+                self._sf_conn.cursor().execute(sql)
+                results["connector"] = "ok"
+            except Exception as e:
+                results["connector"] = f"error: {e}"
+        return results
 
     def _client_markers(self) -> Dict:
         """CLIENT_APP_* / CLIENT_ENVIRONMENT fields for a login body.
@@ -1114,7 +1164,7 @@ class CortexAgent:
             **self._client_markers(),
             "AUTHENTICATOR": "OAUTH",
             "LOGIN_NAME": self.user, "TOKEN": access_token,
-            "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+            "SESSION_PARAMETERS": self._session_parameters()
         }}
         try:
             req = urllib.request.Request(
@@ -1217,7 +1267,7 @@ class CortexAgent:
                 **self._client_markers(),
                 "AUTHENTICATOR": "PROGRAMMATIC_ACCESS_TOKEN",
                 "LOGIN_NAME": self.user, "TOKEN": self.pat,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+                "SESSION_PARAMETERS": self._session_parameters()
             }}
             try:
                 req = urllib.request.Request(
@@ -1253,7 +1303,7 @@ class CortexAgent:
                 **self._client_markers(),
                 "AUTHENTICATOR": "SNOWFLAKE_JWT",
                 "LOGIN_NAME": self.user, "TOKEN": jwt_token,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+                "SESSION_PARAMETERS": self._session_parameters()
             }}
             try:
                 req = urllib.request.Request(
@@ -1285,7 +1335,7 @@ class CortexAgent:
                 **self._client_markers(),
                 "AUTHENTICATOR": "OAUTH",
                 "LOGIN_NAME": self.user, "TOKEN": wif_token,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+                "SESSION_PARAMETERS": self._session_parameters()
             }}
             try:
                 req = urllib.request.Request(
@@ -1404,7 +1454,7 @@ class CortexAgent:
                 "LOGIN_NAME": self.user,
                 "TOKEN": token,
                 "PROOF_KEY": proof_key,
-                "SESSION_PARAMETERS": {"CLIENT_REQUEST_MFA_TOKEN": False}
+                "SESSION_PARAMETERS": self._session_parameters()
             }}
 
             req2 = urllib.request.Request(
@@ -1731,6 +1781,10 @@ class CortexAgent:
             # connector maps `application` to CLIENT_ENVIRONMENT.APPLICATION.
             if self.agent_identity == "marker":
                 kwargs["application"] = AGENT_MARKER_APPLICATION
+            # Same for the query tag: the connector's session is separate, so a
+            # tag set only at the Agent API login wouldn't reach its statements.
+            if self.query_tag:
+                kwargs["session_parameters"] = {"QUERY_TAG": self.query_tag}
             
             # Optional connection params
             for key in ("warehouse", "database", "schema", "role"):
@@ -2334,6 +2388,12 @@ def main():
         metavar="ID",
         help=f"Agent identifier recorded in access history for RSS sessions (default: {DEFAULT_ACT_SUB})"
     )
+    parser.add_argument(
+        "--query-tag",
+        metavar="TAG",
+        help=("QUERY_TAG for every statement in both sessions, for attribution in "
+              f"QUERY_HISTORY (max {QUERY_TAG_MAX_CHARS} chars; JSON works well)")
+    )
     args = parser.parse_args()
     
     if args.list_connections:
@@ -2359,7 +2419,7 @@ warehouse = "MY_WH"
         agent = CortexAgent.from_connection(
             args.connection, model=args.model,
             agent_identity=args.agent_identity, agent_role=args.agent_role,
-            rss=args.rss, act_sub=args.act_sub)
+            rss=args.rss, act_sub=args.act_sub, query_tag=args.query_tag)
         conn_name = agent.conn_name
     except ConfigError as e:
         # A connection exists but its settings are invalid - say so, rather than
@@ -2397,7 +2457,8 @@ Options:
             agent = CortexAgent(account, user, pat, warehouse, model=args.model,
                                 agent_identity=args.agent_identity,
                                 agent_role=args.agent_role,
-                                rss=args.rss, act_sub=args.act_sub)
+                                rss=args.rss, act_sub=args.act_sub,
+                                query_tag=args.query_tag)
         except ConfigError as e:
             print(f"{RED}Configuration error: {e}{RESET}")
             return
@@ -2427,6 +2488,8 @@ Options:
     if agent.rss:
         print(f"{DIM}  Scope:{RESET} {format_rss_status(agent.probe_rss(), agent.rss)}"
               f"{DIM} (act: {agent.act_sub}){RESET}")
+    if agent.query_tag:
+        print(f"{DIM}  Query tag: {agent.query_tag}{RESET}")
 
     print(f"{DIM}Fetching Snowflake context...{RESET}", end=" ", flush=True)
     try:
@@ -2564,6 +2627,26 @@ Options:
                 print(f"{GREEN}⏺ Reflection: {status}{RESET}")
                 continue
             
+            if inp == "/tag" or inp.startswith("/tag "):
+                arg = inp[4:].strip()
+                if not arg:
+                    print(f"{DIM}Query tag: {RESET}{agent.query_tag or '(none)'}")
+                    print(f"{DIM}Usage: /tag <value>  |  /tag off{RESET}")
+                    continue
+                try:
+                    results = agent.apply_query_tag(None if arg.lower() in ("off", "none", "-") else arg)
+                except ConfigError as e:
+                    print(f"{RED}{e}{RESET}")
+                    continue
+                failed = {k: v for k, v in results.items() if v.startswith("error")}
+                if failed:
+                    for session, err in failed.items():
+                        print(f"{RED}Query tag not applied to {session} session: {err[:200]}{RESET}")
+                else:
+                    label = agent.query_tag or "(cleared)"
+                    print(f"{GREEN}⏺ Query tag: {label}{RESET} {DIM}({', '.join(results)} session){RESET}")
+                continue
+
             if inp == "/agent":
                 print(f"{DIM}Probing agent status...{RESET}")
                 status = agent.probe_agent_status(include_connector=True)

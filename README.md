@@ -19,6 +19,7 @@ SSE streaming, and the agentic loop pattern.
 [Features](#features) ·
 [Agent identity](#agent-identity) ·
 [Restricted Session Scope](#restricted-session-scope) ·
+[Query tags](#query-tags) ·
 [Reference](#reference)
 
 </div>
@@ -123,6 +124,7 @@ python nanocortex.py -c myconnection -d MY_DATABASE -s MY_SCHEMA --role ANALYST
 **Governance**
 - **Agent identity** — opt-in, so agent-aware masking policies apply to the agent's sessions ([details](#agent-identity))
 - **Restricted Session Scope** — bind every session to a privilege ceiling via OAuth token exchange ([details](#restricted-session-scope))
+- **Query tags** — tag every statement for attribution in `QUERY_HISTORY`, changeable mid-session ([details](#query-tags))
 
 </td>
 </tr>
@@ -375,6 +377,54 @@ nanocortex runs the model and your credential in the same process, on the same d
 
 ---
 
+## Query tags
+
+A query tag labels every statement a session runs, so you can attribute queries — for
+example to a project, a ticket, or the end user a request came from — in
+`QUERY_HISTORY` and `QUERY_ATTRIBUTION_HISTORY`. Set one at startup, and nanocortex
+applies it to both its Agent API session and its connector session:
+
+```bash
+python nanocortex.py -c myconnection --query-tag '{"app":"nanocortex","ticket":"SEC-142"}'
+```
+
+Or per connection with `query_tag = "..."` in `connections.toml`, or with
+`SNOWFLAKE_QUERY_TAG`. JSON is a good choice, since you can query it back with
+`PARSE_JSON(query_tag)`. The limit is 2,000 characters.
+
+Change it mid-session with `/tag`:
+
+```
+> /tag {"app":"nanocortex","ticket":"SEC-150"}
+⏺ Query tag: {"app":"nanocortex","ticket":"SEC-150"} (rest, connector session)
+> /tag            # show the current tag
+> /tag off        # clear it
+```
+
+Find tagged queries afterwards:
+
+```sql
+SELECT start_time, query_tag, query_text
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE PARSE_JSON(query_tag):ticket::STRING = 'SEC-142'
+ORDER BY start_time DESC;
+```
+
+> [!NOTE]
+> Verified against a live account: the startup tag, and a tag changed with `/tag`, were
+> recorded on statements from both sessions, including under a Restricted Session Scope
+> and on SQL the agent ran through `snowflake_sql_execute`. In that run Snowflake had
+> nanocortex execute the tool client-side, on its own tagged session. Whether a tag
+> reaches SQL that Snowflake executes server-side wasn't observed.
+
+> [!WARNING]
+> **A query tag is attribution, not a control.** Any SQL in the session can overwrite it
+> with `ALTER SESSION SET QUERY_TAG`, and no policy can read it, so don't use it to
+> decide who sees what. It also lands in `ACCOUNT_USAGE` views with long retention and
+> broad read access — prefer opaque identifiers to emails or other personal data.
+
+---
+
 ## How it works
 
 ```mermaid
@@ -414,6 +464,7 @@ flowchart LR
 | `/role <name>` | Switch role |
 | `/wh <name>` | Switch warehouse |
 | `/agent` | Show agent identity and active scope for both sessions |
+| `/tag [value\|off]` | Show, set, or clear the query tag on both sessions |
 | `/model` | Change model |
 | `/q`, `exit` | Quit |
 
@@ -433,11 +484,12 @@ flowchart LR
 --agent-role             Role to bind an OAuth or RSS token to
 --rss                    Restricted Session Scope: predefined, DB.SCHEMA.SCOPE, or @file.yaml
 --act-sub                Agent identifier for RSS sessions (default: nanocortex)
+--query-tag              QUERY_TAG for every statement in both sessions (max 2,000 chars)
 ```
 
 Environment variables: `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`,
 `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_AGENT_IDENTITY`, `SNOWFLAKE_RESTRICTED_SESSION_SCOPE`,
-and `NANOCORTEX_TOKEN_CACHE` (OAuth token cache path).
+`SNOWFLAKE_QUERY_TAG`, and `NANOCORTEX_TOKEN_CACHE` (OAuth token cache path).
 
 Subcommand: `nanocortex.py auth <login|status|logout>` — see
 [Agent Identity](#agent-identity).
